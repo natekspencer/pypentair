@@ -254,7 +254,11 @@ class Pentair:
             raise type(err)(
                 message, request=err.request, response=err.response
             ) from None
-        if success_code and (json.get("data") or {}).get("code") != success_code:
+        response_data = json.get("data") if isinstance(json, Mapping) else None
+        if success_code and (
+            not isinstance(response_data, Mapping)
+            or response_data.get("code") != success_code
+        ):
             _LOGGER.error("Unexpected response from %s: %s", log_url, redact(json))
             raise PentairApiException(f"Unexpected response: {redact(json)}")
         return json

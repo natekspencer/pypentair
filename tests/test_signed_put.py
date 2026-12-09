@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import jwt
@@ -29,7 +30,7 @@ def _token(expires_in: int) -> str:
     )
 
 
-def _response(status: int, body: dict | str) -> requests.Response:
+def _response(status: int, body: Any) -> requests.Response:
     """Return a response with the given status and a JSON or text body."""
     response = requests.Response()
     response.status_code = status
@@ -163,3 +164,22 @@ def test_retry_only_once(pentair: Pentair) -> None:
         with pytest.raises(requests.HTTPError):
             pentair.get_devices()
     assert request.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        ["error"],
+        {"data": ["error"]},
+        {"data": "error"},
+        {"data": None},
+        {"message": "ok"},
+    ],
+)
+def test_update_device_non_mapping_response(pentair: Pentair, body: Any) -> None:
+    """Test a 200 response without a mapping data field raises the API error."""
+    bad = _response(200, body)
+    with patch("pypentair.pentair.requests.request", return_value=bad):
+        with pytest.raises(PentairApiException):
+            pentair.update_device("dev1", {"s14": "1"})
