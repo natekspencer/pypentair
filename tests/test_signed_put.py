@@ -269,3 +269,40 @@ def test_refresh_transient_error_passes_through(pentair: Pentair) -> None:
     with pytest.raises(ClientError) as exc_info:
         pentair.refresh_tokens()
     assert not isinstance(exc_info.value, PentairAuthenticationError)
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("NotAuthorizedException", PentairAuthenticationError),
+        ("TooManyRequestsException", ClientError),
+    ],
+)
+def test_new_user_token_check_errors(code: str, expected: type[Exception]) -> None:
+    """Test only a rejection on first use is reported as an auth failure."""
+    client = Pentair(access_token="a", id_token=_token(10), refresh_token="r")
+    user = MagicMock()
+    user.check_token.side_effect = ClientError(
+        {"Error": {"Code": code}}, "InitiateAuth"
+    )
+    with patch("pypentair.pentair.Cognito", return_value=user):
+        with pytest.raises(expected) as exc_info:
+            client.refresh_tokens()
+    if expected is ClientError:
+        assert not isinstance(exc_info.value, PentairAuthenticationError)
+
+
+def test_update_device_non_json_success(pentair: Pentair) -> None:
+    """Test a 200 reply to a write that isn't JSON raises the API error."""
+    bad = _response(200, "<html>ok</html>")
+    with patch("pypentair.pentair.requests.request", return_value=bad):
+        with pytest.raises(PentairApiException):
+            pentair.update_device("dev1", {"s14": "1"})
+
+
+def test_get_devices_non_json_success(pentair: Pentair) -> None:
+    """Test a 200 read reply that isn't JSON still raises the decode error."""
+    bad = _response(200, "<html>ok</html>")
+    with patch("pypentair.pentair.requests.request", return_value=bad):
+        with pytest.raises(ValueError):
+            pentair.get_devices()

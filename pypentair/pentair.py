@@ -30,6 +30,17 @@ DEVICES_PATH: Final = "device/device-service/user/devices"
 TOKEN_REFRESH_WINDOW: Final = 300  # seconds
 
 
+def _raise_if_rejected(err: ClientError) -> None:
+    """Raise PentairAuthenticationError if Cognito rejected the tokens.
+
+    Only a rejection means the user must sign in again; other errors, such as
+    throttling, may be temporary and are left for the caller to re-raise.
+    """
+    if err.response.get("Error", {}).get("Code") == "NotAuthorizedException":
+        _LOGGER.error(err)
+        raise PentairAuthenticationError(err) from err
+
+
 class Pentair:
     """Pentair account."""
 
@@ -81,8 +92,8 @@ class Pentair:
                     self._user.check_token()
                     self._user.verify_tokens()
                 except ClientError as err:
-                    _LOGGER.error(err)
-                    raise PentairAuthenticationError(err) from err
+                    _raise_if_rejected(err)
+                    raise
         return self._user
 
     def get_auth(self) -> SigV4Auth:
@@ -158,14 +169,8 @@ class Pentair:
             try:
                 user.renew_access_token()
             except ClientError as err:
-                # Only a rejected refresh token means the user must sign in
-                # again; other errors, such as throttling, may be temporary
-                if err.response.get("Error", {}).get("Code") != (
-                    "NotAuthorizedException"
-                ):
-                    raise
-                _LOGGER.error(err)
-                raise PentairAuthenticationError(err) from err
+                _raise_if_rejected(err)
+                raise
         self._auth = None
 
     def _id_token_expires_in(self) -> float:
@@ -257,8 +262,13 @@ class Pentair:
             status_code = response.status_code
             try:
                 json = response.json()
-            except ValueError:
+            except ValueError as err:
                 if status_code == 200:
+                    if success_code:
+                        # The request was sent, so whether it applied is unknown
+                        raise PentairApiException(
+                            "Unexpected response: not JSON"
+                        ) from err
                     raise
                 # Error responses may not have a JSON body, e.g. a gateway error.
                 # Unstructured text can't be redacted reliably, so only its
