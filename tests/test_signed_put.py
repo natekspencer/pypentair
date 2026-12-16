@@ -13,9 +13,10 @@ import pytest
 import requests
 from botocore.auth import SigV4Auth
 from botocore.credentials import Credentials
+from botocore.exceptions import ClientError
 
 from pypentair import Pentair
-from pypentair.exceptions import PentairApiException
+from pypentair.exceptions import PentairApiException, PentairAuthenticationError
 
 URL = "https://api.pentair.cloud/device/device-service/user/device/dev1"
 
@@ -183,3 +184,69 @@ def test_update_device_non_mapping_response(pentair: Pentair, body: Any) -> None
     with patch("pypentair.pentair.requests.request", return_value=bad):
         with pytest.raises(PentairApiException):
             pentair.update_device("dev1", {"s14": "1"})
+
+
+def test_no_retry_after_preemptive_refresh(pentair: Pentair) -> None:
+    """Test a rejection right after a refresh is raised instead of retried."""
+    pentair._user.id_token = _token(60)  # type: ignore[union-attr]
+    denied = _response(403, {"message": "denied"})
+    with patch("pypentair.pentair.requests.request", return_value=denied) as request:
+        with pytest.raises(requests.HTTPError):
+            pentair.get_devices()
+    assert request.call_count == 1
+    pentair._user.renew_access_token.assert_called_once()  # type: ignore[union-attr]
+
+
+def test_refresh_error_raises_authentication_error(pentair: Pentair) -> None:
+    """Test a rejected refresh token raises PentairAuthenticationError."""
+    pentair._user.renew_access_token.side_effect = ClientError(  # type: ignore[union-attr]
+        {"Error": {"Code": "NotAuthorizedException"}}, "InitiateAuth"
+    )
+    with pytest.raises(PentairAuthenticationError):
+        pentair.refresh_tokens()
+
+
+def test_refresh_skips_renew_for_new_user() -> None:
+    """Test a new user that already renewed its tokens is not renewed again."""
+    client = Pentair(access_token="a", id_token=_token(10), refresh_token="r")
+    user = MagicMock(id_token=_token(3600), access_token="a2", refresh_token="r")
+    with patch("pypentair.pentair.Cognito", return_value=user):
+        client.refresh_tokens()
+    user.check_token.assert_called_once()
+    user.renew_access_token.assert_not_called()
+
+
+def test_get_auth_survives_concurrent_refresh() -> None:
+    """Test get_auth returns a signer when another thread clears it."""
+    client = Pentair(refresh_token="refresh")
+    signer = SigV4Auth(Credentials("k", "s", "t"), "execute-api", "us-west-2")
+    client._auth = signer
+
+    def clear_auth() -> bool:
+        client._auth = None
+        return False
+
+    client._user = MagicMock(check_token=MagicMock(side_effect=clear_auth))
+    assert client.get_auth() is signer
+
+
+def test_request_rejects_json_and_data(pentair: Pentair) -> None:
+    """Test passing both json and data raises a TypeError."""
+    with pytest.raises(TypeError):
+        pentair._Pentair__request(  # type: ignore[attr-defined]
+            "put", "path", json={"a": 1}, data=b"{}"
+        )
+
+
+def test_request_signs_raw_data(pentair: Pentair) -> None:
+    """Test a raw data body is sent and covered by the signature."""
+    ok = _response(200, {"data": []})
+    auth = pentair.get_auth()
+    with (
+        patch.object(auth, "add_auth", wraps=auth.add_auth) as add_auth,
+        patch("pypentair.pentair.requests.request", return_value=ok) as request,
+    ):
+        pentair._Pentair__request("post", "path", data=b"raw")  # type: ignore[attr-defined]
+    assert add_auth.call_args.args[0].body == b"raw"
+    assert request.call_args.kwargs["data"] == b"raw"
+    assert "content-type" not in request.call_args.kwargs["headers"]

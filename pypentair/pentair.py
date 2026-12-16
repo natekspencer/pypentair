@@ -87,7 +87,9 @@ class Pentair:
 
     def get_auth(self) -> SigV4Auth:
         """Return the SigV4Auth."""
-        if self.get_user().check_token() or self._auth is None:
+        # Read once, as refresh_tokens() in another thread may clear it
+        auth = self._auth
+        if self.get_user().check_token() or auth is None:
             client = boto_client("cognito-identity", region_name=REGION_NAME)
             logins = {
                 f"cognito-idp.{REGION_NAME}.amazonaws.com/{decode(USER_POOL_ID)}": self.id_token
@@ -103,8 +105,8 @@ class Pentair:
                 response["Credentials"]["SecretKey"],
                 response["Credentials"]["SessionToken"],
             )
-            self._auth = SigV4Auth(credentials, "execute-api", REGION_NAME)
-        return self._auth
+            auth = self._auth = SigV4Auth(credentials, "execute-api", REGION_NAME)
+        return auth
 
     def get_tokens(self) -> dict[str, str]:
         """Return the tokens."""
@@ -147,7 +149,16 @@ class Pentair:
 
     def refresh_tokens(self) -> None:
         """Renew the Cognito tokens and drop the cached SigV4 credentials."""
-        self.get_user().renew_access_token()
+        is_new_user = self._user is None
+        user = self.get_user()
+        # A new user renews expired tokens when it is created, so only renew
+        # again if that left them close to expiry
+        if not is_new_user or self._id_token_expires_in() < TOKEN_REFRESH_WINDOW:
+            try:
+                user.renew_access_token()
+            except ClientError as err:
+                _LOGGER.error(err)
+                raise PentairAuthenticationError(err) from err
         self._auth = None
 
     def _id_token_expires_in(self) -> float:
@@ -167,6 +178,7 @@ class Pentair:
         *,
         path_params: Mapping[str, str] | None = None,
         json: Any = None,
+        data: bytes | None = None,
         success_code: str | None = None,
         **kwargs: Any,
     ) -> Any:
@@ -175,6 +187,8 @@ class Pentair:
         Values in `path_params` identify the account's devices, so they are
         filled into `path` for the request but kept out of logs and errors.
         """
+        if json is not None and data is not None:
+            raise TypeError("Pass either json or data, not both")
         params = path_params or {}
         url = path.format(**params)
         log_url = path.format(**dict.fromkeys(params, REDACTED))
@@ -193,17 +207,20 @@ class Pentair:
             "Making %s request to %s with %s", method, log_url, redact(kwargs)
         )
 
+        refreshed = False
         if self.refresh_token and self._id_token_expires_in() < TOKEN_REFRESH_WINDOW:
             self.refresh_tokens()
+            refreshed = True
 
         # The body must be attached before signing, as it is part of the
         # signature, and the same bytes must be sent.
-        data = None if json is None else json_dumps(json).encode()
+        if json is not None:
+            data = json_dumps(json).encode()
 
         def send() -> requests.Response:
             """Sign and send the request."""
             headers = {"x-amz-id-token": self.id_token}
-            if data is not None:
+            if json is not None:
                 headers["content-type"] = "application/json; charset=UTF-8"
             request = AWSRequest(
                 method=method, url=urljoin(BASE_URL, url), data=data, headers=headers
@@ -221,7 +238,12 @@ class Pentair:
 
         try:
             response = send()
-            if response.status_code in (401, 403) and self.refresh_token:
+            # Tokens refreshed just now are fresh, so a rejection is not expiry
+            if (
+                response.status_code in (401, 403)
+                and self.refresh_token
+                and not refreshed
+            ):
                 _LOGGER.debug("Received %s, refreshing tokens", response.status_code)
                 self.refresh_tokens()
                 response = send()
