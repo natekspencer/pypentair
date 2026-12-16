@@ -150,13 +150,20 @@ class Pentair:
     def refresh_tokens(self) -> None:
         """Renew the Cognito tokens and drop the cached SigV4 credentials."""
         is_new_user = self._user is None
+        old_id_token = self.id_token
         user = self.get_user()
-        # A new user renews expired tokens when it is created, so only renew
-        # again if that left them close to expiry
-        if not is_new_user or self._id_token_expires_in() < TOKEN_REFRESH_WINDOW:
+        # Creating the user renews expired tokens, so don't renew them twice
+        renewed = is_new_user and user.id_token != old_id_token
+        if not renewed or self._id_token_expires_in() < TOKEN_REFRESH_WINDOW:
             try:
                 user.renew_access_token()
             except ClientError as err:
+                # Only a rejected refresh token means the user must sign in
+                # again; other errors, such as throttling, may be temporary
+                if err.response.get("Error", {}).get("Code") != (
+                    "NotAuthorizedException"
+                ):
+                    raise
                 _LOGGER.error(err)
                 raise PentairAuthenticationError(err) from err
         self._auth = None

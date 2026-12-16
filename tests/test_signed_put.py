@@ -250,3 +250,22 @@ def test_request_signs_raw_data(pentair: Pentair) -> None:
     assert add_auth.call_args.args[0].body == b"raw"
     assert request.call_args.kwargs["data"] == b"raw"
     assert "content-type" not in request.call_args.kwargs["headers"]
+
+
+def test_refresh_renews_new_user_with_valid_tokens() -> None:
+    """Test a new user whose tokens were not renewed on creation is renewed."""
+    id_token = _token(3600)
+    client = Pentair(access_token="a", id_token=id_token, refresh_token="r")
+    user = MagicMock(id_token=id_token, access_token="a", refresh_token="r")
+    with patch("pypentair.pentair.Cognito", return_value=user):
+        client.refresh_tokens()
+    user.renew_access_token.assert_called_once()
+
+
+def test_refresh_transient_error_passes_through(pentair: Pentair) -> None:
+    """Test a temporary Cognito error is not reported as an auth failure."""
+    error = ClientError({"Error": {"Code": "TooManyRequestsException"}}, "InitiateAuth")
+    pentair._user.renew_access_token.side_effect = error  # type: ignore[union-attr]
+    with pytest.raises(ClientError) as exc_info:
+        pentair.refresh_tokens()
+    assert not isinstance(exc_info.value, PentairAuthenticationError)
