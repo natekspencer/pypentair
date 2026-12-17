@@ -6,6 +6,7 @@ import hashlib
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -332,17 +333,19 @@ def test_refresh_waits_for_signer_build() -> None:
     identity_client = MagicMock()
     identity_client.get_id.return_value = {"IdentityId": "identity"}
     identity_client.get_credentials_for_identity.side_effect = get_credentials
-    with patch("pypentair.pentair.boto_client", return_value=identity_client):
-        build = threading.Thread(target=client.get_auth)
-        build.start()
+    with (
+        patch("pypentair.pentair.boto_client", return_value=identity_client),
+        ThreadPoolExecutor(max_workers=2) as executor,
+    ):
+        build = executor.submit(client.get_auth)
         assert building.wait(5)
-        refresh = threading.Thread(target=client.refresh_tokens)
-        refresh.start()
-        refresh.join(0.2)
-        assert refresh.is_alive()  # Waiting for the build to finish
+        refresh = executor.submit(client.refresh_tokens)
+        wait([refresh], timeout=0.2)
+        assert not refresh.done()  # Waiting for the build to finish
         finish.set()
-        build.join(5)
-        refresh.join(5)
+        # result() re-raises anything a worker raised
+        assert isinstance(build.result(timeout=5), SigV4Auth)
+        refresh.result(timeout=5)
 
     client._user.renew_access_token.assert_called_once()
     assert client._auth is None
@@ -359,12 +362,14 @@ def test_concurrent_requests_near_expiry_renew_once(pentair: Pentair) -> None:
 
     user.renew_access_token.side_effect = renew  # type: ignore[union-attr]
     ok = _response(200, {"data": []})
-    with patch("pypentair.pentair.requests.request", return_value=ok):
-        threads = [threading.Thread(target=pentair.get_devices) for _ in range(3)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(5)
+    with (
+        patch("pypentair.pentair.requests.request", return_value=ok),
+        ThreadPoolExecutor(max_workers=3) as executor,
+    ):
+        requests_made = [executor.submit(pentair.get_devices) for _ in range(3)]
+        # result() re-raises anything a worker raised
+        for request in requests_made:
+            assert request.result(timeout=5) == {"data": []}
     user.renew_access_token.assert_called_once()  # type: ignore[union-attr]
 
 
