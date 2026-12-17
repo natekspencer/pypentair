@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -306,3 +307,82 @@ def test_get_devices_non_json_success(pentair: Pentair) -> None:
     with patch("pypentair.pentair.requests.request", return_value=bad):
         with pytest.raises(ValueError):
             pentair.get_devices()
+
+
+def test_refresh_waits_for_signer_build() -> None:
+    """Test a refresh during a signer build clears the signer it stores."""
+    client = Pentair(refresh_token="refresh")
+    client._user = MagicMock(
+        check_token=MagicMock(return_value=False), id_token=_token(3600)
+    )
+    building = threading.Event()
+    finish = threading.Event()
+
+    def get_credentials(**_: Any) -> dict:
+        building.set()
+        assert finish.wait(5)
+        return {
+            "Credentials": {
+                "AccessKeyId": "k",
+                "SecretKey": "s",
+                "SessionToken": "t",
+            }
+        }
+
+    identity_client = MagicMock()
+    identity_client.get_id.return_value = {"IdentityId": "identity"}
+    identity_client.get_credentials_for_identity.side_effect = get_credentials
+    with patch("pypentair.pentair.boto_client", return_value=identity_client):
+        build = threading.Thread(target=client.get_auth)
+        build.start()
+        assert building.wait(5)
+        refresh = threading.Thread(target=client.refresh_tokens)
+        refresh.start()
+        refresh.join(0.2)
+        assert refresh.is_alive()  # Waiting for the build to finish
+        finish.set()
+        build.join(5)
+        refresh.join(5)
+
+    client._user.renew_access_token.assert_called_once()
+    assert client._auth is None
+
+
+def test_concurrent_requests_near_expiry_renew_once(pentair: Pentair) -> None:
+    """Test requests that start together near expiry renew the tokens once."""
+    user = pentair._user
+    user.id_token = _token(60)  # type: ignore[union-attr]
+
+    def renew() -> None:
+        time.sleep(0.1)
+        user.id_token = _token(3600)  # type: ignore[union-attr]
+
+    user.renew_access_token.side_effect = renew  # type: ignore[union-attr]
+    ok = _response(200, {"data": []})
+    with patch("pypentair.pentair.requests.request", return_value=ok):
+        threads = [threading.Thread(target=pentair.get_devices) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+    user.renew_access_token.assert_called_once()  # type: ignore[union-attr]
+
+
+def test_retry_skips_refresh_after_another_refresh(pentair: Pentair) -> None:
+    """Test a rejection is retried without a refresh if tokens already changed."""
+    user = pentair._user
+    ok = _response(200, {"data": []})
+
+    def respond(*_: Any, **__: Any) -> requests.Response:
+        if not respond.calls:  # type: ignore[attr-defined]
+            respond.calls = 1  # type: ignore[attr-defined]
+            # Another request refreshes while this one is in flight
+            user.id_token = _token(7200)  # type: ignore[union-attr]
+            return _response(401, {"message": "denied"})
+        return ok
+
+    respond.calls = 0  # type: ignore[attr-defined]
+    with patch("pypentair.pentair.requests.request", side_effect=respond) as request:
+        pentair.get_devices()
+    assert request.call_count == 2
+    user.renew_access_token.assert_not_called()  # type: ignore[union-attr]

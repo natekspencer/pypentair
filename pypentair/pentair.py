@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Mapping
 from json import dumps as json_dumps
@@ -60,6 +61,9 @@ class Pentair:
         self._access_token = access_token
         self._id_token = id_token
         self._refresh_token = refresh_token
+        # Guards the Cognito user, its tokens and the cached signer, so a
+        # refresh and a signer rebuild in different threads can't interleave
+        self._lock = threading.RLock()
 
     @property
     def access_token(self) -> str | None:
@@ -78,46 +82,49 @@ class Pentair:
 
     def get_user(self) -> Cognito:
         """Return the Cognito user."""
-        if self._user is None:
-            self._user = Cognito(
-                decode(USER_POOL_ID),
-                decode(CLIENT_ID),
-                username=self._username,
-                access_token=self.access_token,
-                id_token=self.id_token,
-                refresh_token=self.refresh_token,
-            )
-            if self.access_token or self.id_token:
-                try:
-                    self._user.check_token()
-                    self._user.verify_tokens()
-                except ClientError as err:
-                    _raise_if_rejected(err)
-                    raise
-        return self._user
+        with self._lock:
+            if self._user is None:
+                self._user = Cognito(
+                    decode(USER_POOL_ID),
+                    decode(CLIENT_ID),
+                    username=self._username,
+                    access_token=self.access_token,
+                    id_token=self.id_token,
+                    refresh_token=self.refresh_token,
+                )
+                if self.access_token or self.id_token:
+                    try:
+                        self._user.check_token()
+                        self._user.verify_tokens()
+                    except ClientError as err:
+                        _raise_if_rejected(err)
+                        raise
+            return self._user
 
     def get_auth(self) -> SigV4Auth:
         """Return the SigV4Auth."""
-        # Read once, as refresh_tokens() in another thread may clear it
-        auth = self._auth
-        if self.get_user().check_token() or auth is None:
-            client = boto_client("cognito-identity", region_name=REGION_NAME)
-            logins = {
-                f"cognito-idp.{REGION_NAME}.amazonaws.com/{decode(USER_POOL_ID)}": self.id_token
-            }
-            response = client.get_id(
-                IdentityPoolId=decode(IDENTITY_POOL_ID), Logins=logins
-            )
-            response = client.get_credentials_for_identity(
-                IdentityId=response["IdentityId"], Logins=logins
-            )
-            credentials = Credentials(
-                response["Credentials"]["AccessKeyId"],
-                response["Credentials"]["SecretKey"],
-                response["Credentials"]["SessionToken"],
-            )
-            auth = self._auth = SigV4Auth(credentials, "execute-api", REGION_NAME)
-        return auth
+        # Held while building, so a refresh can't clear the cache mid-build and
+        # then have a signer for the old tokens stored after it
+        with self._lock:
+            auth = self._auth
+            if self.get_user().check_token() or auth is None:
+                client = boto_client("cognito-identity", region_name=REGION_NAME)
+                logins = {
+                    f"cognito-idp.{REGION_NAME}.amazonaws.com/{decode(USER_POOL_ID)}": self.id_token
+                }
+                response = client.get_id(
+                    IdentityPoolId=decode(IDENTITY_POOL_ID), Logins=logins
+                )
+                response = client.get_credentials_for_identity(
+                    IdentityId=response["IdentityId"], Logins=logins
+                )
+                credentials = Credentials(
+                    response["Credentials"]["AccessKeyId"],
+                    response["Credentials"]["SecretKey"],
+                    response["Credentials"]["SessionToken"],
+                )
+                auth = self._auth = SigV4Auth(credentials, "execute-api", REGION_NAME)
+            return auth
 
     def get_tokens(self) -> dict[str, str]:
         """Return the tokens."""
@@ -160,18 +167,19 @@ class Pentair:
 
     def refresh_tokens(self) -> None:
         """Renew the Cognito tokens and drop the cached SigV4 credentials."""
-        is_new_user = self._user is None
-        old_id_token = self.id_token
-        user = self.get_user()
-        # Creating the user renews expired tokens, so don't renew them twice
-        renewed = is_new_user and user.id_token != old_id_token
-        if not renewed or self._id_token_expires_in() < TOKEN_REFRESH_WINDOW:
-            try:
-                user.renew_access_token()
-            except ClientError as err:
-                _raise_if_rejected(err)
-                raise
-        self._auth = None
+        with self._lock:
+            is_new_user = self._user is None
+            old_id_token = self.id_token
+            user = self.get_user()
+            # Creating the user renews expired tokens, so don't renew them twice
+            renewed = is_new_user and user.id_token != old_id_token
+            if not renewed or self._id_token_expires_in() < TOKEN_REFRESH_WINDOW:
+                try:
+                    user.renew_access_token()
+                except ClientError as err:
+                    _raise_if_rejected(err)
+                    raise
+            self._auth = None
 
     def _id_token_expires_in(self) -> float:
         """Return the seconds until the id token expires, or 0 if unknown."""
@@ -220,9 +228,16 @@ class Pentair:
         )
 
         refreshed = False
-        if self.refresh_token and self._id_token_expires_in() < TOKEN_REFRESH_WINDOW:
-            self.refresh_tokens()
-            refreshed = True
+        # Checked under the lock, so requests that start together near expiry
+        # renew once: the others see the renewed token
+        with self._lock:
+            if (
+                self.refresh_token
+                and self._id_token_expires_in() < TOKEN_REFRESH_WINDOW
+            ):
+                self.refresh_tokens()
+                refreshed = True
+        sent_id_token: str | None = None
 
         # The body must be attached before signing, as it is part of the
         # signature, and the same bytes must be sent.
@@ -231,13 +246,18 @@ class Pentair:
 
         def send() -> requests.Response:
             """Sign and send the request."""
-            headers = {"x-amz-id-token": self.id_token}
+            nonlocal sent_id_token
+            # Taken together, as getting the signer may renew the tokens
+            with self._lock:
+                auth = self.get_auth()
+                sent_id_token = self.id_token
+            headers = {"x-amz-id-token": sent_id_token}
             if json is not None:
                 headers["content-type"] = "application/json; charset=UTF-8"
             request = AWSRequest(
                 method=method, url=urljoin(BASE_URL, url), data=data, headers=headers
             )
-            self.get_auth().add_auth(request)
+            auth.add_auth(request)
             prepped = request.prepare()
             return requests.request(
                 method,
@@ -257,7 +277,10 @@ class Pentair:
                 and not refreshed
             ):
                 _LOGGER.debug("Received %s, refreshing tokens", response.status_code)
-                self.refresh_tokens()
+                with self._lock:
+                    # Skip if another request already refreshed after sending
+                    if self.id_token == sent_id_token:
+                        self.refresh_tokens()
                 response = send()
             status_code = response.status_code
             try:
